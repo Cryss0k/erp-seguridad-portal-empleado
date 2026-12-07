@@ -6,4 +6,4 @@ cryptography>=43.0.0
 SQLAlchemy>=2.0.30,<3
 psycopg[binary]>=3.2,<4
 PyJWT>=2.8,<3
-gunicorn>=22.0
+gunicorn>=27.0.1
