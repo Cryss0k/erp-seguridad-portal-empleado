@@ -150,3 +150,22 @@ def detalle_liquidacion(liq_id):
 
 
 # [AVANCE-DEMO] Los nuevos endpoints de la demostraciÃ³n CI/CD se agregan debajo de esta lÃ­nea.
+
+
+@bp.get("/vacaciones/estado")
+@requiere_token
+def estado_vacaciones():
+    """Estado de las solicitudes de vacaciones del empleado del token (sin el texto libre del motivo)."""
+    with db.get_db() as conn:
+        filas = (
+            conn.execute(
+                text(
+                    "SELECT id, fecha_inicio, fecha_fin, estado FROM vacaciones "
+                    "WHERE empleado_id = :e ORDER BY id DESC LIMIT 50"
+                ),
+                {"e": g.empleado_id},
+            )
+            .mappings()
+            .all()
+        )
+    return jsonify({"data": [dict(f) for f in filas], "count": len(filas)})
