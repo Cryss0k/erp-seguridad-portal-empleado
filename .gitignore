@@ -8,3 +8,4 @@ env/
 .sonar/
 .scannerwork/
 zap_*/
+zap-out/
