@@ -1,28 +1,21 @@
 """
-Pruebas de seguridad del Portal del Empleado (EVS3).
-Verifican las medidas de protección de datos, sesión, cabeceras y validaciones.
+Pruebas de seguridad del Portal del Empleado (EVS3 + EVS4).
+Verifican las medidas de protecciÃ³n de datos, sesiÃ³n, cabeceras, validaciones y lÃ­mites de intentos.
 Ejecutar: python -m unittest discover tests -v
-No contienen contraseñas literales: se generan al azar para cada ejecución.
+No contienen contraseÃ±as literales: se generan al azar para cada ejecuciÃ³n.
 """
 import glob
 import os
 import re
-import secrets
 import sqlite3
-import tempfile
 import unittest
 
-from cryptography.fernet import Fernet
-
-os.environ["FLASK_SECRET_KEY"] = secrets.token_hex(32)
-os.environ["DATA_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
-_tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-_tmp.close()
-os.environ["PORTAL_DB_PATH"] = _tmp.name
-os.environ["FLASK_DEBUG"] = "0"
-
+import entorno  # noqa: F401  (debe ir antes de importar la aplicaciÃ³n)
 import app as portal  # noqa: E402
+import db as capa_db  # noqa: E402
 import init_db  # noqa: E402
+from extensiones import limiter  # noqa: E402
+limiter.enabled = False
 
 JUAN, MARIA = "12.345.678-5", "9.876.543-3"
 
@@ -34,7 +27,7 @@ def token(client, url="/login"):
 
 class PruebasSeguridad(unittest.TestCase):
     def setUp(self):
-        self.claves = init_db.crear_bd(_tmp.name)
+        self.claves = init_db.crear_bd(reset=True)
         self.c = portal.app.test_client()
 
     def login(self, client=None, rut=JUAN, password=None):
@@ -47,15 +40,15 @@ class PruebasSeguridad(unittest.TestCase):
         return self.c.post(url, data=data)
 
     def volcado_bd(self):
-        conn = sqlite3.connect(_tmp.name)
+        conn = sqlite3.connect(entorno.RUTA_BD)
         texto = "\n".join(str(r) for t in ("empleados", "liquidaciones", "vacaciones")
                           for r in conn.execute(f"SELECT * FROM {t}"))
         conn.close()
         return texto
 
-    # ---------------- contraseñas, cifrado y secretos
+    # ---------------- contraseÃ±as, cifrado y secretos
     def test_contrasenas_con_hash_y_sal(self):
-        conn = sqlite3.connect(_tmp.name)
+        conn = sqlite3.connect(entorno.RUTA_BD)
         hashes = [r[0] for r in conn.execute("SELECT password_hash FROM empleados")]
         conn.close()
         for h in hashes:
@@ -80,7 +73,7 @@ class PruebasSeguridad(unittest.TestCase):
                 codigo = f.read()
             self.assertIsNone(patron.search(codigo), f"posible credencial en {os.path.basename(ruta)}")
 
-    # ---------------- sesión y cookies
+    # ---------------- sesiÃ³n y cookies
     def test_cookie_de_sesion_httponly_samesite_y_expiracion(self):
         r = self.login()
         self.assertEqual(r.status_code, 302)
@@ -125,17 +118,17 @@ class PruebasSeguridad(unittest.TestCase):
         self.assertNotIn(b"Traceback", r.data)
 
     def test_error_500_generico(self):
-        original = portal.get_db
-        portal.get_db = lambda: (_ for _ in ()).throw(sqlite3.OperationalError("tabla secreta"))
+        original = capa_db.get_db
+        capa_db.get_db = lambda: (_ for _ in ()).throw(sqlite3.OperationalError("tabla secreta"))
         try:
             r = self.c.post("/login", data={"rut": JUAN, "password": "x" * 8, "csrf_token": token(self.c)})
         finally:
-            portal.get_db = original
+            capa_db.get_db = original
         self.assertEqual(r.status_code, 500)
         self.assertNotIn(b"Traceback", r.data)
         self.assertNotIn(b"tabla secreta", r.data)
 
-    # ---------------- inyección, validación y control de acceso
+    # ---------------- inyecciÃ³n, validaciÃ³n y control de acceso
     def test_sqli_login_bloqueado(self):
         for payload in ("' OR '1'='1", "' OR '1'='1' --", "12.345.678-9'"):
             r = self.login(rut=payload, password="' OR '1'='1")
@@ -150,7 +143,7 @@ class PruebasSeguridad(unittest.TestCase):
         self.login()
         lista = self.c.get("/liquidaciones?empleado_id=2").data.decode()
         self.assertEqual(lista.count("Ver detalle"), 2)
-        conn = sqlite3.connect(_tmp.name)
+        conn = sqlite3.connect(entorno.RUTA_BD)
         ajena = conn.execute("SELECT id FROM liquidaciones WHERE empleado_id = 2").fetchone()[0]
         propia = conn.execute("SELECT id FROM liquidaciones WHERE empleado_id = 1").fetchone()[0]
         conn.close()
@@ -206,6 +199,31 @@ class PruebasSeguridad(unittest.TestCase):
         self.assertNotIn("nuevo.correo@empresa.cl", self.volcado_bd())
         self.assertNotIn("+56900001111", self.volcado_bd())
         self.assertIn("n***@empresa.cl", self.c.get("/dashboard").data.decode())
+
+    # ---------------- lÃ­mite de intentos y salud del servicio
+    def test_limite_de_intentos_en_login_web(self):
+        limiter.enabled = True
+        limiter.reset()
+        try:
+            estados = [self.login(password="clave-incorrecta").status_code for _ in range(11)]
+        finally:
+            limiter.enabled = False
+            limiter.reset()
+        self.assertEqual(estados[:10], [401] * 10)
+        self.assertEqual(estados[10], 429)
+
+    def test_healthz_sin_datos_sensibles(self):
+        r = self.c.get("/healthz")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["status"], "ok")
+        self.assertEqual(set(r.get_json()), {"status", "version"})
+
+    def test_sin_credenciales_en_workflows(self):
+        raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        patron = re.compile(r"(?i)(password|secret|token|key)\w*\s*[:=]\s*[\"']?(?!\$\{\{)[A-Za-z0-9+/=_-]{20,}")
+        for ruta in glob.glob(os.path.join(raiz, ".github", "workflows", "*.yml")):
+            with open(ruta, encoding="utf-8") as f:
+                self.assertIsNone(patron.search(f.read()), f"posible credencial en {os.path.basename(ruta)}")
 
 
 if __name__ == "__main__":

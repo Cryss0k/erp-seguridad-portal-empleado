@@ -1,0 +1,33 @@
+# Blueprint de Render (opcional: tambiÃ©n puedes crear el servicio a mano con los mismos valores).
+# Los secretos NO van aquÃ­: se cargan en el panel de Render (sync: false).
+services:
+  - type: web
+    name: portal-empleado
+    runtime: python
+    plan: free
+    region: virginia
+    buildCommand: pip install -r requirements.txt && python init_db.py
+    startCommand: gunicorn app:app -c gunicorn.conf.py
+    healthCheckPath: /healthz
+    autoDeploy: false # el despliegue lo dispara solo GitHub Actions, despuÃ©s del Security Gate
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: APP_ENV
+        value: production
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: FLASK_DEBUG
+        value: "0"
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_ADMIN_URL
+        sync: false
+      - key: FLASK_SECRET_KEY
+        sync: false
+      - key: JWT_SECRET_KEY
+        sync: false
+      - key: DATA_ENCRYPTION_KEY
+        sync: false
