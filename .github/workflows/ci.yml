@@ -1,0 +1,122 @@
+# CI + Security Gate: se ejecuta en cada Pull Request hacia main.
+# Los tres jobs (tests, gitleaks, zap-dast) deben marcarse como "Required" en la protecciÃ³n de main.
+name: CI - Security Gate
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+      - name: Pruebas de seguridad (SQLite temporal, llaves aleatorias; nunca se toca la BD de producciÃ³n)
+        run: python -m unittest discover tests -v
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Buscar secretos en el cÃ³digo fuente y en los workflows
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo" zricethezav/gitleaks:latest \
+            detect --source /repo --no-git --redact --no-banner --verbose
+
+  zap-dast:
+    name: zap-dast
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Entorno efÃ­mero (secretos aleatorios y BD temporal, sin acceso a producciÃ³n)
+        run: |
+          FLASK_SECRET_KEY=$(python -c 'import secrets; print(secrets.token_hex(32))')
+          JWT_SECRET_KEY=$(python -c 'import secrets; print(secrets.token_hex(32))')
+          DATA_ENCRYPTION_KEY=$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')
+          echo "::add-mask::$FLASK_SECRET_KEY"
+          echo "::add-mask::$JWT_SECRET_KEY"
+          echo "::add-mask::$DATA_ENCRYPTION_KEY"
+          {
+            echo "FLASK_SECRET_KEY=$FLASK_SECRET_KEY"
+            echo "JWT_SECRET_KEY=$JWT_SECRET_KEY"
+            echo "DATA_ENCRYPTION_KEY=$DATA_ENCRYPTION_KEY"
+            echo "DATABASE_URL=sqlite:///$RUNNER_TEMP/ci.db"
+            echo "DATABASE_ADMIN_URL=sqlite:///$RUNNER_TEMP/ci.db"
+            echo "RATELIMIT_ENABLED=0"
+            echo "APP_ENV=ci"
+          } >> "$GITHUB_ENV"
+
+      - name: Crear BD temporal con datos de demostraciÃ³n
+        run: python init_db.py --semilla --silencioso
+
+      - name: Levantar la aplicaciÃ³n para el escaneo dinÃ¡mico
+        run: |
+          gunicorn app:app -c gunicorn.conf.py --bind 127.0.0.1:5000 > gunicorn.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fs http://127.0.0.1:5000/healthz > /dev/null && exit 0
+            sleep 1
+          done
+          echo "La aplicaciÃ³n no arrancÃ³" && cat gunicorn.log && exit 1
+
+      - name: Escaneo OWASP ZAP baseline (Security Gate)
+        run: |
+          mkdir -p zap-out
+          cp .zap/rules.tsv zap-out/rules.tsv
+          chmod -R a+rwx zap-out
+          docker run --rm --network host -v "$GITHUB_WORKSPACE/zap-out:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
+            -t http://127.0.0.1:5000 -c rules.tsv -m 2 -I \
+            -r zap-report.html -J zap-report.json
+
+      - name: Resumen de alertas
+        if: always()
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, collections, os
+          ruta = "zap-out/zap-report.json"
+          print("## Resultado OWASP ZAP (DAST)")
+          if not os.path.exists(ruta):
+              print("No se generÃ³ reporte.")
+          else:
+              datos = json.load(open(ruta, encoding="utf-8"))
+              cuenta = collections.Counter()
+              for sitio in datos.get("site", []):
+                  for alerta in sitio.get("alerts", []):
+                      cuenta[alerta.get("riskdesc", "?").split(" ")[0]] += 1
+              for riesgo, n in sorted(cuenta.items()):
+                  print(f"- {riesgo}: {n}")
+              if not cuenta:
+                  print("Sin alertas.")
+          PY
+
+      - name: Publicar reporte ZAP como artefacto
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-report
+          path: |
+            zap-out/zap-report.html
+            zap-out/zap-report.json
+          if-no-files-found: warn

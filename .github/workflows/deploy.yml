@@ -1,0 +1,44 @@
+# CD: se ejecuta Ãºnicamente cuando un Pull Request ya aprobado por el Security Gate se fusiona en main.
+# main estÃ¡ protegida (exige PR y checks en verde), por lo que ningÃºn push directo llega hasta aquÃ­.
+name: CD - Deploy a Render
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-produccion
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Disparar el despliegue en Render (Deploy Hook guardado como secreto)
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          test -n "$RENDER_DEPLOY_HOOK_URL" || { echo "Falta el secreto RENDER_DEPLOY_HOOK_URL"; exit 1; }
+          curl --fail --silent --show-error -X POST "${RENDER_DEPLOY_HOOK_URL}&ref=${GITHUB_SHA}" > /dev/null
+          echo "Despliegue solicitado para el commit ${GITHUB_SHA::7}"
+
+      - name: Prueba de humo - la URL pÃºblica debe responder con la versiÃ³n reciÃ©n desplegada
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          test -n "$APP_URL" || { echo "Falta la variable APP_URL (Settings > Variables)"; exit 1; }
+          esperado="${GITHUB_SHA::7}"
+          for i in $(seq 1 60); do
+            respuesta=$(curl -fs --max-time 20 "$APP_URL/healthz" || true)
+            echo "intento $i: $respuesta"
+            if echo "$respuesta" | grep -q "\"version\":\"$esperado\""; then
+              echo "Despliegue verificado en $APP_URL (commit $esperado)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "La versiÃ³n $esperado no apareciÃ³ en $APP_URL/healthz" && exit 1
